@@ -1,0 +1,46 @@
+## 各功能模块实现逻辑总结
+
+### 1. [`config/settings.py`](config/settings.py) — 配置中心
+集中管理千问 API 密钥、模型名称（ASR/视频/文本）、文件上传路径、输出目录、FFmpeg 路径等全局配置。使用 `BASE_DIR` 基于文件自身位置自动计算项目根目录，确保路径不依赖运行工作目录。
+
+### 2. [`utils/file_utils.py`](utils/file_utils.py) — 文件工具
+- **`save_uploaded_file()`**：保存上传文件到指定目录，并做**写入验证**（检查文件是否确实落盘），防止安全软件拦截导致文件丢失
+- **`ensure_directories()`**：启动时确保所有必要目录（手册上传、视频上传、输出）存在
+
+### 3. [`modules/manual_parser.py`](modules/manual_parser.py) — 手册解析
+支持 `.txt` 和 `.docx` 两种格式的编码手册解析。解析流程：
+1. **提取手册名称**：从文件名自动获取
+2. **提取时间窗间隔**：通过正则匹配"时间窗/间隔/每 X 秒"等关键词
+3. **提取编码维度树**：识别一级维度（一、二、三...）和二级维度（1.1、(1)、- 等），构建层级结构
+4. **提取编码规则**：按段落分类提取"定义"、"示例"、"不编规则"三类规则
+返回结构化字典 `{manual_name, time_window, dimensions, rules}`。
+
+### 4. [`modules/qwen_client.py`](modules/qwen_client.py) — 千问API客户端
+封装三种千问模型的调用：
+- **语音识别（ASR）**：使用 `qwen3-asr-flash`，优先 DashScope SDK（支持本地文件），回退 OpenAI 兼容模式（Base64编码）。内置**自动重试机制**（最多3次），区分网络错误和认证错误给出不同提示。识别结果按句子分割为带时间戳的片段。
+- **视频行为分析**：使用 `qwen3-vl-plus`，按时间窗逐段分析。**大文件处理**：>20MB 时自动裁剪当前时间窗片段，裁剪后仍过大则压缩（降码率/降分辨率）。
+- **文本编码**：使用 `qwen-plus`，接收含编码规则和数据的提示词，输出 JSON 格式结构化结果，设置 `response_format={"type": "json_object"}`。
+
+### 5. [`modules/speech_recognition.py`](modules/speech_recognition.py) — 语音识别
+- **音频提取**：ffmpeg 提取音频（16kHz、单声道、PCM WAV），失败自动回退 pydub
+- **语音识别**：调用千问 ASR API，支持**长音频自动分片**（>5分钟时按300秒分割，分别识别后合并并调整时间戳）
+- **时间窗对齐**：`align_speech_to_time_windows()` 将语音片段按时间窗分组，便于后续与视频行为数据对齐
+
+### 6. [`modules/pipeline.py`](modules/pipeline.py) — 核心流水线
+串联所有模块的端到端处理流程：
+1. **`parse_manual()`** → 解析编码手册
+2. **`extract_speech()`** → 从视频提取语音并识别（容错：失败返回空列表不阻断流程）
+3. **`analyze_video()`** → 视频行为分析（支持大视频自动分片，合并结果并调整时间戳）
+4. **`align_merge()`** → 将语音识别结果与视频行为分析结果按时间窗对齐合并
+5. **`encode()`** → 构建编码提示词，调用文本模型进行动态编码
+6. **`generate_documents()`** → 生成 Excel 和 Word 报告文档
+
+**大文件处理策略**：视频 >50MB 时自动分割为 5 分钟片段分别处理，结果合并后按时间戳排序。
+
+### 7. [`frontend/app.py`](frontend/app.py) — Streamlit前端
+三步式交互界面：
+- **Step 1**：上传编码手册 → 解析并展示手册详情（名称、时间窗、维度）
+- **Step 2**：上传视频 → 依次执行语音识别、视频分析、对齐合并、动态编码，每一步都有状态提示
+- **Step 3**：查看编码结果 JSON → 生成并下载 Excel/Word 报告
+
+使用 `st.session_state` 维护多步骤状态，支持侧边栏配置 FFmpeg 路径和重置流程。
